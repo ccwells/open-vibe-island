@@ -26,6 +26,10 @@ public struct GeminiHookPayload: Equatable, Codable, Sendable {
     public var terminalSessionID: String?
     public var terminalTTY: String?
     public var terminalTitle: String?
+    /// Warp pane UUID resolved at hook time via `WarpSQLiteReader`.
+    /// Populated by `withRuntimeContext` when `terminalApp == "Warp"`.
+    /// Used by `TerminalJumpService` for precision tab switching.
+    public var warpPaneUUID: String?
 
     private enum CodingKeys: String, CodingKey {
         case cwd
@@ -45,6 +49,9 @@ public struct GeminiHookPayload: Equatable, Codable, Sendable {
         case terminalSessionID = "terminal_session_id"
         case terminalTTY = "terminal_tty"
         case terminalTitle = "terminal_title"
+        // warpPaneUUID is derived at hook-CLI runtime and never serialised
+        // as part of the Gemini hook JSON payload; it is only written to
+        // the GeminiHookPayload struct so it flows through to the bridge.
     }
 
     public init(
@@ -64,7 +71,8 @@ public struct GeminiHookPayload: Equatable, Codable, Sendable {
         terminalApp: String? = nil,
         terminalSessionID: String? = nil,
         terminalTTY: String? = nil,
-        terminalTitle: String? = nil
+        terminalTitle: String? = nil,
+        warpPaneUUID: String? = nil
     ) {
         self.cwd = cwd
         self.hookEventName = hookEventName
@@ -83,6 +91,7 @@ public struct GeminiHookPayload: Equatable, Codable, Sendable {
         self.terminalSessionID = terminalSessionID
         self.terminalTTY = terminalTTY
         self.terminalTitle = terminalTitle
+        self.warpPaneUUID = warpPaneUUID
     }
 }
 
@@ -132,7 +141,8 @@ public extension GeminiHookPayload {
             paneTitle: terminalTitle ?? "Gemini \(sessionID.prefix(8))",
             workingDirectory: cwd,
             terminalSessionID: terminalSessionID,
-            terminalTTY: terminalTTY
+            terminalTTY: terminalTTY,
+            warpPaneUUID: warpPaneUUID
         )
     }
 
@@ -205,19 +215,42 @@ public extension GeminiHookPayload {
         withRuntimeContext(
             environment: environment,
             currentTTYProvider: { currentTTY() },
-            terminalLocatorProvider: { terminalLocator(for: $0) }
+            terminalLocatorProvider: { terminalLocator(for: $0) },
+            warpPaneResolver: Self.defaultWarpPaneResolver
         )
+    }
+
+    /// Default production resolver — PID-based lookup first, cwd-based
+    /// as the fallback. Mirrors ClaudeHookPayload.defaultWarpPaneResolver;
+    /// see that file for the rationale.
+    static let defaultWarpPaneResolver: @Sendable (String) -> String? = { cwd in
+        let reader = WarpSQLiteReader()
+        if let context = WarpProcessResolver.resolveCurrentPaneContext(),
+           let uuid = reader.lookupPaneUUIDByShellPID(
+               context.shellPID,
+               terminalServerPID: context.terminalServerPID
+           ) {
+            return uuid
+        }
+        return reader.lookupPaneUUID(forCwd: cwd)
     }
 
     func withRuntimeContext(
         environment: [String: String],
         currentTTYProvider: () -> String?,
-        terminalLocatorProvider: (String) -> (sessionID: String?, tty: String?, title: String?)
+        terminalLocatorProvider: (String) -> (sessionID: String?, tty: String?, title: String?),
+        warpPaneResolver: (String) -> String? = Self.defaultWarpPaneResolver
     ) -> GeminiHookPayload {
         var payload = self
 
         if payload.terminalApp == nil {
             payload.terminalApp = inferTerminalApp(from: environment)
+        }
+
+        // Resolve Warp pane UUID from the live SQLite state so the jump service
+        // can switch to the exact tab hosting this Gemini CLI session.
+        if payload.terminalApp == "Warp", payload.warpPaneUUID == nil {
+            payload.warpPaneUUID = warpPaneResolver(payload.cwd)
         }
 
         if payload.terminalTTY == nil {
@@ -257,6 +290,9 @@ public extension GeminiHookPayload {
     }
 
     private static let noLocatorTerminalApps: Set<String> = [
+        // Warp has no AppleScript dictionary; pane identity is resolved via
+        // SQLite (warpPaneResolver) rather than the focused-terminal locator.
+        "warp",
         "cmux", "kaku", "wezterm", "zellij",
         "vs code", "vs code insiders", "cursor", "windsurf", "trae",
         "intellij idea", "webstorm", "pycharm", "goland", "clion",
@@ -330,52 +366,62 @@ public extension GeminiHookPayload {
     }
 
     private func inferTerminalApp(from environment: [String: String]) -> String? {
-        if environment["ITERM_SESSION_ID"] != nil || environment["LC_TERMINAL"] == "iTerm2" {
-            return "iTerm"
-        }
-
+        // Multiplexers run inside a host terminal but expose their own pane
+        // context. Detect them first so the captured jumpTarget points at
+        // the multiplexer pane instead of the outer terminal.
         if environment["CMUX_WORKSPACE_ID"] != nil || environment["CMUX_SOCKET_PATH"] != nil {
             return "cmux"
         }
-
         if environment["ZELLIJ"] != nil {
             return "Zellij"
         }
 
+        // TERM_PROGRAM is the most reliable terminal signal. Each terminal sets
+        // it when it execs the shell, so it cannot leak across apps via macOS
+        // GUI environment inheritance (unlike per-app vars such as
+        // WARP_IS_LOCAL_SHELL_SESSION or GHOSTTY_RESOURCES_DIR which propagate
+        // to child processes launched from within those terminals).
+        if let termProgram = environment["TERM_PROGRAM"]?.lowercased(), !termProgram.isEmpty {
+            switch termProgram {
+            case "apple_terminal":
+                return "Terminal"
+            case "iterm.app", "iterm2":
+                return "iTerm"
+            case let value where value.contains("warp"):
+                return "Warp"
+            case let value where value.contains("ghostty"):
+                return "Ghostty"
+            case "kaku":
+                return "Kaku"
+            case let value where value.contains("wezterm"):
+                return "WezTerm"
+            case "vscode":
+                return "VS Code"
+            case "vscode-insiders":
+                return "VS Code Insiders"
+            case "windsurf":
+                return "Windsurf"
+            case "trae":
+                return "Trae"
+            default:
+                break
+            }
+        }
+
+        // Fallback for terminals that don't set TERM_PROGRAM. These per-app
+        // env vars are vulnerable to the GUI inheritance leak documented above;
+        // only consult them when TERM_PROGRAM gave nothing useful.
+        if environment["ITERM_SESSION_ID"] != nil || environment["LC_TERMINAL"] == "iTerm2" {
+            return "iTerm"
+        }
+        if environment["WARP_IS_LOCAL_SHELL_SESSION"] != nil {
+            return "Warp"
+        }
         if environment["GHOSTTY_RESOURCES_DIR"] != nil {
             return "Ghostty"
         }
 
-        if environment["WARP_IS_LOCAL_SHELL_SESSION"] != nil {
-            return "Warp"
-        }
-
-        let termProgram = environment["TERM_PROGRAM"]?.lowercased()
-        switch termProgram {
-        case .some("apple_terminal"):
-            return "Terminal"
-        case .some("iterm.app"), .some("iterm2"):
-            return "iTerm"
-        case let value? where value.contains("ghostty"):
-            return "Ghostty"
-        case let value? where value.contains("warp"):
-            return "Warp"
-        case let value? where value.contains("wezterm"):
-            return "WezTerm"
-        case .some("kaku"):
-            return "Kaku"
-        case .some("vscode"):
-            return "VS Code"
-        case .some("vscode-insiders"):
-            return "VS Code Insiders"
-        case .some("windsurf"):
-            return "Windsurf"
-        case .some("trae"):
-            return "Trae"
-        default:
-            break
-        }
-
+        // JetBrains IDEs set TERMINAL_EMULATOR=JetBrains-JediTerm.
         if let terminalEmulator = environment["TERMINAL_EMULATOR"]?.lowercased(),
            terminalEmulator.contains("jetbrains") {
             if let bundleID = environment["__CFBundleIdentifier"]?.lowercased() {

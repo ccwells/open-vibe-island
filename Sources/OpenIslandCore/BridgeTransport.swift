@@ -19,18 +19,31 @@ public enum BridgeSocketLocation {
         URL(fileURLWithPath: "/tmp/open-island-\(getuid()).sock")
     }
 
+    /// Returns `true` when `path` is within the current user's home directory.
+    /// Used to validate environment-variable socket path overrides so that
+    /// a compromised agent process cannot redirect the hook CLI to an
+    /// attacker-controlled socket outside the user's home tree.
+    static func isSafePath(_ path: String) -> Bool {
+        let home = NSHomeDirectory()
+        return path.hasPrefix(home + "/") || path == home
+    }
+
     public static func currentURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
-        if let path = environment["OPEN_ISLAND_SOCKET_PATH"], !path.isEmpty {
+        if let path = environment["OPEN_ISLAND_SOCKET_PATH"], !path.isEmpty, isSafePath(path) {
             return URL(fileURLWithPath: path)
         }
 
-        if let legacyPath = environment["VIBE_ISLAND_SOCKET_PATH"], !legacyPath.isEmpty {
+        if let legacyPath = environment["VIBE_ISLAND_SOCKET_PATH"], !legacyPath.isEmpty, isSafePath(legacyPath) {
             return URL(fileURLWithPath: legacyPath)
         }
 
         return defaultURL
     }
 
+    /// Returns a unique test socket URL in `/tmp`. Tests pass this URL
+    /// directly to `BridgeServer`/`BridgeCommandClient` constructors, so it
+    /// never goes through `currentURL()` and is not subject to the
+    /// `isSafePath` environment-variable guard.
     public static func uniqueTestURL() -> URL {
         URL(fileURLWithPath: "/tmp/open-island-test-\(UUID().uuidString).sock")
     }
@@ -80,6 +93,10 @@ public enum BridgeClientRole: String, Codable, Sendable {
 }
 
 public enum BridgeCommand: Equatable, Codable, Sendable {
+    /// Presents the per-launch shared secret so the server can verify the
+    /// caller is the legitimate hook CLI (or another trusted client) and not
+    /// a rogue process. Must be the first command sent after connecting.
+    case authenticate(token: String)
     case registerClient(role: BridgeClientRole)
     case requestQuestion(sessionID: String, prompt: QuestionPrompt)
     case resolvePermission(sessionID: String, resolution: PermissionResolution)
@@ -92,6 +109,7 @@ public enum BridgeCommand: Equatable, Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type
+        case token
         case role
         case sessionID
         case prompt
@@ -105,6 +123,7 @@ public enum BridgeCommand: Equatable, Codable, Sendable {
     }
 
     private enum CommandType: String, Codable {
+        case authenticate
         case registerClient
         case requestQuestion
         case resolvePermission
@@ -121,6 +140,8 @@ public enum BridgeCommand: Equatable, Codable, Sendable {
         let type = try container.decode(CommandType.self, forKey: .type)
 
         switch type {
+        case .authenticate:
+            self = .authenticate(token: try container.decode(String.self, forKey: .token))
         case .registerClient:
             self = .registerClient(role: try container.decode(BridgeClientRole.self, forKey: .role))
         case .requestQuestion:
@@ -155,6 +176,9 @@ public enum BridgeCommand: Equatable, Codable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
         switch self {
+        case let .authenticate(token):
+            try container.encode(CommandType.authenticate, forKey: .type)
+            try container.encode(token, forKey: .token)
         case let .registerClient(role):
             try container.encode(CommandType.registerClient, forKey: .type)
             try container.encode(role, forKey: .role)

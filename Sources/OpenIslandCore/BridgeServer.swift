@@ -9,6 +9,13 @@ public final class BridgeServer: @unchecked Sendable {
         let readSource: DispatchSourceRead
         var role: BridgeClientRole?
         var buffer = Data()
+        /// True once the client has presented the correct token via
+        /// `BridgeCommand.authenticate`. When `expectedToken` is nil on the
+        /// server, all connections are implicitly authenticated.
+        var isAuthenticated: Bool = false
+        /// Cancelled once the client authenticates. Fires `removeClient` if
+        /// the client has not authenticated within the allowed window.
+        var authTimeoutWork: DispatchWorkItem?
     }
 
     private struct PendingApproval {
@@ -60,6 +67,7 @@ public final class BridgeServer: @unchecked Sendable {
     }
 
     private let socketURL: URL
+    private let expectedToken: String?
     private let queue = DispatchQueue(label: "app.openisland.bridge.server")
     private let queueKey = DispatchSpecificKey<Void>()
 
@@ -81,10 +89,16 @@ public final class BridgeServer: @unchecked Sendable {
     /// overwritten whenever AppModel pushes a fresh snapshot.
     private var localState = SessionState()
 
+    /// When `expectedToken` is non-nil, every new connection must present
+    /// that token via `BridgeCommand.authenticate` within 2 seconds or be
+    /// disconnected. Passing `nil` disables auth enforcement (useful for
+    /// tests that don't generate a token file).
     public init(
-        socketURL: URL = BridgeSocketLocation.defaultURL
+        socketURL: URL = BridgeSocketLocation.defaultURL,
+        expectedToken: String? = nil
     ) {
         self.socketURL = socketURL
+        self.expectedToken = expectedToken
         queue.setSpecific(key: queueKey, value: ())
     }
 
@@ -135,6 +149,14 @@ public final class BridgeServer: @unchecked Sendable {
                     throw BridgeTransportError.systemCallFailed("bind", errno)
                 }
             }
+
+            // Restrict the socket file to owner-only (0600) so that group
+            // members cannot connect even if the parent directory is group-
+            // accessible. This is defense-in-depth on top of the token auth.
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: url.path
+            )
 
             guard listen(fd, 16) != -1 else {
                 throw BridgeTransportError.systemCallFailed("listen", errno)
@@ -243,12 +265,25 @@ public final class BridgeServer: @unchecked Sendable {
             }
         }
 
-        clients[clientID] = ClientConnection(
+        let implicitlyAuthenticated = expectedToken == nil
+        var connection = ClientConnection(
             id: clientID,
             fileDescriptor: fileDescriptor,
             readSource: readSource,
-            role: nil
+            role: nil,
+            isAuthenticated: implicitlyAuthenticated
         )
+
+        if !implicitlyAuthenticated {
+            // Give the client 2 seconds to present the correct token.
+            let timeoutWork = DispatchWorkItem { [weak self] in
+                self?.removeClient(clientID)
+            }
+            connection.authTimeoutWork = timeoutWork
+            queue.asyncAfter(deadline: .now() + 2, execute: timeoutWork)
+        }
+
+        clients[clientID] = connection
         readSource.resume()
 
         send(.hello(BridgeHello()), to: clientID)
@@ -300,7 +335,28 @@ public final class BridgeServer: @unchecked Sendable {
     }
 
     private func handle(_ command: BridgeCommand, from clientID: UUID) {
+        // --- Authentication gate ---
+        // If an expected token is configured, only allow commands from
+        // authenticated clients. The sole exception is `authenticate` itself.
+        if expectedToken != nil, clients[clientID]?.isAuthenticated == false {
+            if case let .authenticate(token) = command, token == expectedToken {
+                clients[clientID]?.isAuthenticated = true
+                clients[clientID]?.authTimeoutWork?.cancel()
+                clients[clientID]?.authTimeoutWork = nil
+                send(.response(.acknowledged), to: clientID)
+            } else {
+                // Wrong token or a non-authenticate command sent before auth.
+                removeClient(clientID)
+            }
+            return
+        }
+
         switch command {
+        case .authenticate:
+            // Authenticated clients that send a redundant authenticate are
+            // acknowledged silently — this handles reconnect races.
+            send(.response(.acknowledged), to: clientID)
+
         case let .registerClient(role):
             guard var client = clients[clientID] else {
                 return
@@ -2567,7 +2623,7 @@ public final class BridgeServer: @unchecked Sendable {
     }
 
     private func hasSession(id: String) -> Bool {
-        localState.session(id: id) != nil || localState.session(id: id) != nil
+        localState.session(id: id) != nil || stateSnapshot.session(id: id) != nil
     }
 
     private func send(_ envelope: BridgeEnvelope, to clientID: UUID) {

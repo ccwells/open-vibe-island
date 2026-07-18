@@ -1280,10 +1280,64 @@ struct TerminalJumpService {
         return output
     }
 
+    /// Well-known absolute paths for CLI tools installed by VS Code / JetBrains
+    /// and their forks. Preferred over PATH-searching via `env` to prevent a
+    /// compromised PATH entry from hijacking the jump action.
+    /// Fallback to `env` is still allowed when none of the absolute paths
+    /// resolve to an executable — handles non-standard install locations.
+    private static let absolutePathOverrides: [String: [String]] = [
+        "code":          ["/usr/local/bin/code"],
+        "code-insiders": ["/usr/local/bin/code-insiders"],
+        "cursor":        ["/usr/local/bin/cursor"],
+        "windsurf":      ["/usr/local/bin/windsurf"],
+        "trae":          ["/usr/local/bin/trae"],
+        "idea":          [
+            "/usr/local/bin/idea",
+            // JetBrains Toolbox installs scripts here:
+            (NSHomeDirectory() as NSString).appendingPathComponent(
+                "Library/Application Support/JetBrains/Toolbox/scripts/idea"
+            ),
+        ],
+        "webstorm":      [
+            "/usr/local/bin/webstorm",
+            (NSHomeDirectory() as NSString).appendingPathComponent(
+                "Library/Application Support/JetBrains/Toolbox/scripts/webstorm"
+            ),
+        ],
+        "pycharm":       [
+            "/usr/local/bin/pycharm",
+            (NSHomeDirectory() as NSString).appendingPathComponent(
+                "Library/Application Support/JetBrains/Toolbox/scripts/pycharm"
+            ),
+        ],
+        "goland":        [
+            "/usr/local/bin/goland",
+            (NSHomeDirectory() as NSString).appendingPathComponent(
+                "Library/Application Support/JetBrains/Toolbox/scripts/goland"
+            ),
+        ],
+    ]
+
     private static func defaultProcessRunner(executable: String, arguments: [String]) -> Bool {
+        // Prefer an absolute path for the executable if we have a known-safe
+        // location. Fall back to PATH-searching via `env` only when none of
+        // the candidates exist.
+        let executableURL: URL
+        if let candidates = absolutePathOverrides[executable],
+           let resolvedPath = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
+            executableURL = URL(fileURLWithPath: resolvedPath)
+        } else {
+            executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        }
+
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [executable] + arguments
+        if executableURL.lastPathComponent == "env" {
+            process.executableURL = executableURL
+            process.arguments = [executable] + arguments
+        } else {
+            process.executableURL = executableURL
+            process.arguments = arguments
+        }
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
@@ -1304,6 +1358,8 @@ struct TerminalJumpService {
         return value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
     }
 }
 

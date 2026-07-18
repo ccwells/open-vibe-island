@@ -157,6 +157,8 @@ struct TerminalTextSender {
         return value
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
     }
 
     private static func runAppleScript(_ script: String) -> Bool {

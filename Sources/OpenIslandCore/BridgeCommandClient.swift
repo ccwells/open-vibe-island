@@ -8,9 +8,21 @@ public final class BridgeCommandClient: @unchecked Sendable {
         self.socketURL = socketURL
     }
 
+    /// Sends `command` to the bridge server and waits for a response.
+    ///
+    /// - Parameters:
+    ///   - command: The command to send.
+    ///   - timeout: Socket send/receive timeout in seconds (default 45).
+    ///   - authToken: Token to present in the `authenticate` handshake.
+    ///     Defaults to `BridgeTokenStore.read()`, which reads the token
+    ///     file written by the running app instance. Pass an explicit
+    ///     string in tests to authenticate against a server created with
+    ///     a known token without needing a real token file on disk.
+    ///     Pass `nil` explicitly to skip authentication entirely.
     public func send(
         _ command: BridgeCommand,
-        timeout: TimeInterval = 45
+        timeout: TimeInterval = 45,
+        authToken: String? = BridgeTokenStore.read()
     ) throws -> BridgeResponse? {
         let fileDescriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fileDescriptor != -1 else {
@@ -26,8 +38,9 @@ public final class BridgeCommandClient: @unchecked Sendable {
             // connecting. Prevents a hook binary from being redirected
             // (via OPEN_ISLAND_SOCKET_PATH) to a socket planted by another
             // user on a shared machine.
-            var st = stat()
-            if stat(socketURL.path, &st) == 0, st.st_uid != getuid() {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: socketURL.path),
+               let ownerID = attrs[.ownerAccountID] as? Int,
+               ownerID != Int(getuid()) {
                 throw BridgeTransportError.systemCallFailed("socket ownership mismatch", EPERM)
             }
 
@@ -68,7 +81,7 @@ public final class BridgeCommandClient: @unchecked Sendable {
             // absent (app not running, or old version), skip auth — the server
             // will either accept without a token (expectedToken == nil) or
             // reject after its 2-second timeout.
-            if let token = BridgeTokenStore.read() {
+            if let token = authToken {
                 let authData = try BridgeCodec.encodeLine(.command(.authenticate(token: token)))
                 try writeAll(authData, to: fileDescriptor)
 

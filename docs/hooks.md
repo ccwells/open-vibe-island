@@ -321,18 +321,47 @@ Setting `interrupt: true` terminates the current agent turn immediately.
 
 ## Terminal Auto-detection
 
-The hook process infers the terminal type from environment variables at runtime:
+The hook process infers the terminal type from environment variables at runtime.
+
+### Detection priority order
+
+1. **Multiplexers** (`CMUX_WORKSPACE_ID`, `CMUX_SOCKET_PATH`, `ZELLIJ`) — checked first because they run inside a host terminal but expose their own pane context.
+2. **`TERM_PROGRAM`** — the most reliable signal. Terminals set this when they exec the shell, so it cannot leak across apps via macOS GUI environment inheritance. Maps:
+
+| `TERM_PROGRAM` value | Inferred terminal |
+|---|---|
+| `Apple_Terminal` | `Terminal` |
+| `iterm.app` / `iterm2` | `iTerm` |
+| contains `warp` | `Warp` |
+| contains `ghostty` | `Ghostty` |
+| `kaku` | `Kaku` |
+| contains `wezterm` | `WezTerm` |
+| `vscode` | `VS Code` |
+| `windsurf` | `Windsurf` |
+| `trae` | `Trae` |
+
+3. **Per-app environment variable fallback** — only consulted when `TERM_PROGRAM` is absent. Vulnerable to the GUI inheritance leak; e.g. opening Warp from a Ghostty tab causes Warp's shells to inherit `GHOSTTY_RESOURCES_DIR`. Primary signals:
 
 | Environment variable | Inferred terminal |
 |---|---|
 | `ITERM_SESSION_ID` or `LC_TERMINAL=iTerm2` | `iTerm` |
-| `CMUX_WORKSPACE_ID` or `CMUX_SOCKET_PATH` | `cmux` |
-| `GHOSTTY_RESOURCES_DIR` | `Ghostty` |
 | `WARP_IS_LOCAL_SHELL_SESSION` | `Warp` |
-| `TERM_PROGRAM=Apple_Terminal` | `Terminal` |
-| `TERM_PROGRAM=WezTerm` | `WezTerm` |
+| `GHOSTTY_RESOURCES_DIR` | `Ghostty` |
+| `TERMINAL_EMULATOR` contains `jetbrains` | JetBrains IDE |
 
-For iTerm, Terminal, and Ghostty the process additionally runs an AppleScript query to obtain the session ID, TTY, and window title — used to power the "jump back to terminal" feature. The `cmux` terminal uses `CMUX_SURFACE_ID` instead of AppleScript.
+### Post-detection enrichment
+
+After the terminal is identified, the hook process collects additional metadata:
+
+| Terminal | Enrichment |
+|---|---|
+| **Warp** | `warpPaneUUID` — resolved by querying Warp's SQLite database at `~/Library/Group Containers/2BBY89MBSN.dev.warp/.../warp.sqlite`. The PID-based lookup (`WarpProcessResolver`) walks the process ancestor chain to find the shell child of `terminal-server`, then joins against `terminal_panes` by index. Falls back to a cwd-based join through `commands`/`blocks` history when PID correlation is unavailable. Stored in `JumpTarget.warpPaneUUID`. |
+| **iTerm, Terminal.app** | `terminalSessionID`, `terminalTTY`, `terminalTitle` — via AppleScript query on the focused session |
+| **Ghostty** | Same AppleScript fields, but only captured on `SessionStart` / `UserPromptSubmit` hooks (the focused terminal is reliable only at those moments) |
+| **cmux** | `terminalSessionID` from `CMUX_SURFACE_ID` environment variable |
+| **Zellij** | `terminalSessionID` from `ZELLIJ_PANE_ID:ZELLIJ_SESSION_NAME` |
+
+Warp does **not** use an AppleScript locator — it has no published AppleScript dictionary. The `warpPaneUUID` is what powers the one-click precision tab jump via AX menu automation.
 
 ---
 

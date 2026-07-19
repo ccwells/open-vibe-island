@@ -1051,6 +1051,9 @@ public extension ClaudeHookPayload {
     }
 
     private static let noLocatorTerminalApps: Set<String> = [
+        // Warp has no AppleScript dictionary; pane identity is resolved via
+        // SQLite (warpPaneResolver) rather than the focused-terminal locator.
+        "warp",
         "cmux", "kaku", "wezterm", "zellij",
         "vs code", "vs code insiders", "cursor", "windsurf", "trae",
         "intellij idea", "webstorm", "pycharm", "goland", "clion",

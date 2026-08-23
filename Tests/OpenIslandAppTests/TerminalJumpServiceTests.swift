@@ -465,6 +465,100 @@ final class TerminalJumpServiceTests: XCTestCase {
         XCTAssertEqual(openedArguments.values, [["codex://threads/\(threadID)"]])
     }
 
+    // MARK: - AppleScript newline escaping
+
+    func testGhosttyJumpScriptDoesNotContainRawNewlinesFromSessionID() {
+        // Regression for the Phase 1 fix: a \n inside a session ID would
+        // terminate the AppleScript string literal, producing a syntax error
+        // at runtime. After the fix the newline is collapsed to a space and
+        // the generated script must contain no raw \n inside any quoted
+        // string that came from user-controlled data.
+        let target = JumpTarget(
+            terminalApp: "Ghostty",
+            workspaceName: "demo",
+            paneTitle: "Claude demo",
+            workingDirectory: "/tmp/demo",
+            terminalSessionID: "abc\ndef"  // embedded newline
+        )
+
+        let script = TerminalJumpService().ghosttyJumpScript(for: target)
+
+        // The escaped form of the session ID must appear as "abc def" (space
+        // replacing the newline), never as a literal \n that would break the
+        // AppleScript compiler.
+        XCTAssertTrue(script.contains("\"abc def\""), "Session ID \\n should be collapsed to space")
+        // Raw newline within a double-quoted string region would break the script.
+        // We check the segment of the script where the session ID is embedded:
+        // if `abc` and `def` appear on separate lines inside a quoted string, the
+        // script would fail to parse. The presence of "abc def" (above) already
+        // proves this, but also verify the raw form does not appear.
+        XCTAssertFalse(
+            script.contains("\"abc\n"),
+            "Script must not contain a raw newline inside a quoted string value"
+        )
+    }
+
+    func testGhosttyJumpScriptDoesNotContainRawCarriageReturnFromWorkingDirectory() {
+        let target = JumpTarget(
+            terminalApp: "Ghostty",
+            workspaceName: "demo",
+            paneTitle: "Claude demo",
+            workingDirectory: "/tmp/demo\rpath",  // embedded \r
+            terminalSessionID: nil
+        )
+
+        let script = TerminalJumpService().ghosttyJumpScript(for: target)
+
+        // \r should be collapsed to a space in the working-directory string.
+        XCTAssertTrue(
+            script.contains("/tmp/demo path"),
+            "Working directory \\r should be collapsed to space"
+        )
+    }
+
+    func testITermJumpScriptDoesNotContainRawNewlineFromSessionID() {
+        // iTerm jump also interpolates terminalSessionID and terminalTTY.
+        // Verify those fields also go through the newline guard.
+        let target = JumpTarget(
+            terminalApp: "iTerm",
+            workspaceName: "demo",
+            paneTitle: "Claude demo",
+            workingDirectory: "/tmp/demo",
+            terminalSessionID: "session\nwith\nnewlines",
+            terminalTTY: "/dev/ttys\n999"
+        )
+
+        // We can't call the private iterm script generator directly, so instead
+        // exercise it via the public jump() entry point with a spy on the
+        // appleScriptRunner. The spy captures whatever script the service
+        // builds and lets us inspect it without running osascript.
+        let scriptBox = CapturedScriptBox()
+        let service = TerminalJumpService(
+            applicationResolver: { id in
+                id == "com.googlecode.iterm2" ? URL(fileURLWithPath: "/Applications/iTerm.app") : nil
+            },
+            appRunningChecker: { id in id == "com.googlecode.iterm2" },
+            openAction: { _ in },
+            appleScriptRunner: { script in
+                scriptBox.value = script
+                return ""  // pretend "no match" so jump falls through
+            }
+        )
+
+        _ = try? service.jump(to: target)
+
+        let capturedScript = scriptBox.value
+        // The embedded newlines must not survive into the generated script.
+        XCTAssertFalse(
+            capturedScript.contains("session\nwith"),
+            "Raw newline in session ID must be collapsed before embedding in script"
+        )
+        XCTAssertFalse(
+            capturedScript.contains("/dev/ttys\n999"),
+            "Raw newline in TTY must be collapsed before embedding in script"
+        )
+    }
+
     func testTraeCNJumpFallsBackToWorkspaceViaTraeCLI() throws {
         let openedArguments = OpenedArgumentsBox()
         let processInvocations = ProcessInvocationBox()
@@ -498,6 +592,10 @@ final class TerminalJumpServiceTests: XCTestCase {
         XCTAssertEqual(processInvocations.values.first?.0, "trae")
         XCTAssertEqual(processInvocations.values.first?.1, ["-r", "/Users/test/open-vibe-island"])
     }
+}
+
+final class CapturedScriptBox: @unchecked Sendable {
+    var value: String = ""
 }
 
 final class ReadSequenceBox: @unchecked Sendable {

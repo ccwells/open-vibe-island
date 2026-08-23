@@ -510,7 +510,7 @@ final class AppModel {
     private var hasStarted = false
 
     @ObservationIgnored
-    private let bridgeServer = BridgeServer()
+    private let bridgeServer: BridgeServer
 
     @ObservationIgnored
     private var bridgeClient = LocalBridgeClient()
@@ -588,6 +588,13 @@ final class AppModel {
             await ForegroundTerminalSessionProbe().matches(session: session)
         }
     ) {
+        // Generate the per-launch bridge token before the server is created so
+        // that the server can enforce authentication from the first connection.
+        // If token generation fails (e.g., disk full), auth is disabled for
+        // this session and the server behaves as it did before this feature.
+        let bridgeToken = try? BridgeTokenStore.generateAndPersist()
+        self.bridgeServer = BridgeServer(expectedToken: bridgeToken)
+
         self.terminalJumpAction = terminalJumpAction
         self.isNotificationSessionAlreadyFrontmost = isNotificationSessionAlreadyFrontmost
         UserDefaults.standard.register(defaults: [
@@ -1159,6 +1166,12 @@ final class AppModel {
             guard let self else { return }
 
             do {
+                // Authenticate first if a token is available. The server
+                // ignores auth when expectedToken is nil, so this is safe
+                // against both old and new server versions.
+                if let token = BridgeTokenStore.read() {
+                    try await client.send(.authenticate(token: token))
+                }
                 try await client.send(.registerClient(role: .observer))
                 self.isBridgeReady = true
                 self.lastActionMessage = "Bridge ready. Waiting for Claude and Codex hook events."
